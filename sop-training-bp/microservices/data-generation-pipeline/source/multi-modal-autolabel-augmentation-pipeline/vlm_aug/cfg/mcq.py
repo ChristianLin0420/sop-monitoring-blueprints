@@ -11,6 +11,11 @@
 ######################################################################################################
 
 
+# Unified question template for both single-operator and two-operator modes
+# Focus: recognize which actions are present in the video (not temporal order)
 QUESTION_TEMPLATE = """<video>\\nThere are [STEP] possible steps for the SOP (Standard Operation Procedure) of the given video.
-What step is the [SUBJECT] doing?
+What steps are being performed in this video?
 """
+
+# Legacy: kept for backward compatibility but not used in unified mode
+QUESTION_TEMPLATE_CONCURRENT = QUESTION_TEMPLATE

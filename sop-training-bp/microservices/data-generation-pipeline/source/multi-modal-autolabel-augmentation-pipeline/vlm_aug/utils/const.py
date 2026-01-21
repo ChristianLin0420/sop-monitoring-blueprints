@@ -51,3 +51,8 @@ MIN_FRAMES = "min_frames"
 MAX_FRAMES = "max_frames"
 FRAME_COUNTS = "frame_cnts"
 DYNAMIC_SAMPLE = "dynamic_sample"
+
+# Two-operator mode / Concurrent actions
+CONCURRENT_ACTION_SEP = "-"
+DEFAULT_SUBJECT_CONCURRENT = "workers"
+STEPS_TOKEN = "[STEPS]"

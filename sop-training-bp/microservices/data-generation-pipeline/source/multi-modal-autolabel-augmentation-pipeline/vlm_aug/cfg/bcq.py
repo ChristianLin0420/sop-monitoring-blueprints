@@ -11,4 +11,9 @@
 ######################################################################################################
 
 
-QUESTION_TEMPLATE = "<video>\\nIs the [SUBJECT] [STEP]"
+# Unified question template for both single-operator and two-operator modes
+# Action-focused (operator-agnostic) to handle any number of operators
+QUESTION_TEMPLATE = "<video>\\nIs [STEP] being performed in this video"
+
+# Legacy: kept for backward compatibility
+QUESTION_TEMPLATE_CONCURRENT = QUESTION_TEMPLATE

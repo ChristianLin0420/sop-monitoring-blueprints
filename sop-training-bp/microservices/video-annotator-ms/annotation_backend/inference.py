@@ -873,7 +873,10 @@ async def split_video(
 
     Args:
         video_id: The video ID to split
-        request_body: Request body with format {"timestamps": [{"start": float, "end": float, "actionIndex": int, "actionDescription": str}, ...]}
+        request_body: Request body with format {
+            "timestamps": [{"start": float, "end": float, "actionIndex": int, "actionDescription": str}, ...],
+            "twoOperatorMode": bool (optional, default False)
+        }
 
     Returns:
         Dict: Dictionary containing split results
@@ -890,6 +893,10 @@ async def split_video(
         raise HTTPException(status_code=400, detail="Invalid request body format")
 
     timestamps = request_body.get("timestamps")
+    two_operator_mode = request_body.get("twoOperatorMode", False)
+    
+    app_logger.info(f"Two-operator mode: {two_operator_mode}")
+    
     if not timestamps or not isinstance(timestamps, list) or len(timestamps) == 0:
         app_logger.error(f"Invalid timestamp data: {timestamps}")
         raise HTTPException(status_code=400, detail="Invalid timestamp data")
@@ -986,10 +993,10 @@ async def split_video(
 
         # Use moviepy to split video
         result_clips = await _split_video_by_timestamps(
-            video_metadata, valid_timestamps
+            video_metadata, valid_timestamps, two_operator_mode
         )
 
-        return {"status": "success", "clips": result_clips}
+        return {"status": "success", "clips": result_clips, "twoOperatorMode": two_operator_mode}
     except Exception as e:
         app_logger.error(f"Error processing video split request: {str(e)}")
         app_logger.error(traceback.format_exc())
@@ -998,13 +1005,72 @@ async def split_video(
         )
 
 
+def _find_concurrent_time_segments(timestamps: List[Dict]) -> List[Dict]:
+    """Find time segments where actions overlap (concurrent actions).
+    
+    For two-operator scenarios, this groups overlapping actions into time segments
+    with the set of concurrent actions for each segment.
+    
+    Args:
+        timestamps: List of timestamp dicts with start, end, actionIndex, actionDescription
+        
+    Returns:
+        List of time segments, each with start, end, and list of concurrent actions
+    """
+    if not timestamps:
+        return []
+    
+    # Collect all time boundaries
+    events = []
+    for i, ts in enumerate(timestamps):
+        events.append((ts["start"], "start", i))
+        events.append((ts["end"], "end", i))
+    
+    # Sort by time (and by type so "end" comes before "start" at same time)
+    events.sort(key=lambda x: (x[0], x[1] == "start"))
+    
+    segments = []
+    active_actions = set()
+    prev_time = None
+    
+    for time, event_type, idx in events:
+        # Create a segment for the interval if there were active actions
+        if prev_time is not None and prev_time < time and active_actions:
+            # Get action info for all active actions
+            concurrent_actions = []
+            for action_idx in active_actions:
+                concurrent_actions.append({
+                    "actionIndex": timestamps[action_idx]["actionIndex"],
+                    "actionDescription": timestamps[action_idx]["actionDescription"]
+                })
+            
+            segments.append({
+                "start": prev_time,
+                "end": time,
+                "concurrent_actions": concurrent_actions,
+                "is_concurrent": len(concurrent_actions) > 1
+            })
+        
+        # Update active actions
+        if event_type == "start":
+            active_actions.add(idx)
+        else:
+            active_actions.discard(idx)
+        
+        prev_time = time
+    
+    return segments
+
+
 async def _split_video_by_timestamps(
-    video_metadata: Video, timestamps: List[Dict]
+    video_metadata: Video, timestamps: List[Dict], two_operator_mode: bool = False
 ) -> List[Dict]:
     """Use moviepy to split video based on timestamps
 
     Args:
-        video_path: Video file path
+        video_metadata: Video metadata object
+        timestamps: List of timestamp dicts
+        two_operator_mode: If True, allows overlapping timestamps for concurrent actions
 
     Returns:
         List[Dict]: List of split results, each containing segment information
@@ -1074,7 +1140,7 @@ async def _split_video_by_timestamps(
         app_logger.error(traceback.format_exc())
         raise HTTPException(status_code=400, detail="Failed to analyze video file")
 
-    app_logger.info(f"Starting video split, {len(timestamps)} time segments")
+    app_logger.info(f"Starting video split, {len(timestamps)} time segments, two_operator_mode={two_operator_mode}")
     result_clips = []
     annotation_data = []  # Store annotation data for JSON file
 
@@ -1089,6 +1155,161 @@ async def _split_video_by_timestamps(
     app_logger.info(f"Creating clips subfolder: {clips_subfolder}")
     create_dir(clips_subfolder)
 
+    # TWO-OPERATOR MODE: Handle concurrent/overlapping actions
+    if two_operator_mode:
+        app_logger.info("Processing in two-operator mode (concurrent actions allowed)")
+        
+        # Find concurrent time segments
+        concurrent_segments = _find_concurrent_time_segments(timestamps)
+        app_logger.info(f"Found {len(concurrent_segments)} time segments with concurrent action analysis")
+        
+        timeline_order = 0
+        action_combo_count = {}  # Track repetition for action combinations
+        
+        for i, segment in enumerate(concurrent_segments):
+            start_time = segment["start"]
+            end_time = segment["end"]
+            concurrent_actions = segment["concurrent_actions"]
+            is_concurrent = segment["is_concurrent"]
+            
+            # Validate timestamps against video duration
+            if video_duration > 0 and start_time >= video_duration:
+                app_logger.warning(f"Start time {start_time}s exceeds video duration, skipping")
+                continue
+            if video_duration > 0 and end_time > video_duration:
+                end_time = video_duration
+            
+            if end_time - start_time < 0.1:
+                app_logger.warning(f"Segment too short ({end_time - start_time}s), skipping")
+                continue
+            
+            timeline_order += 1
+            
+            # Generate filename based on action(s)
+            # For concurrent: "01-03_video_1_1.mp4" (actions 1 and 3)
+            # For single: "02_video_1_1.mp4" (action 2)
+            action_indices = sorted([a["actionIndex"] for a in concurrent_actions])
+            action_numbers = [str(idx + 1).zfill(2) for idx in action_indices]
+            action_prefix = "-".join(action_numbers)
+            
+            # Track repetition for this action combination
+            combo_key = tuple(action_indices)
+            if combo_key not in action_combo_count:
+                action_combo_count[combo_key] = 0
+            action_combo_count[combo_key] += 1
+            repetition_count = action_combo_count[combo_key]
+            
+            output_filename = f"{action_prefix}_{video_name_without_ext}_{repetition_count}_{timeline_order}.mp4"
+            output_path = os.path.join(clips_subfolder, output_filename)
+            
+            app_logger.info(f"Processing concurrent segment {i+1}: {start_time}s-{end_time}s, actions: {action_prefix}")
+            
+            try:
+                # Load and extract subclip
+                full_clip = VideoFileClip(video_path)
+                subclip = full_clip.subclip(start_time, end_time)
+                
+                subclip.write_videofile(
+                    output_path,
+                    codec='libx264',
+                    audio_codec='aac',
+                    preset='fast',
+                    ffmpeg_params=[
+                        '-crf', '23',
+                        '-profile:v', 'high',
+                        '-level:v', '4.0',
+                        '-pix_fmt', 'yuv420p',
+                        '-movflags', '+faststart',
+                        '-avoid_negative_ts', 'make_zero'
+                    ],
+                    logger=None
+                )
+                
+                subclip.close()
+                full_clip.close()
+                
+                if os.path.exists(output_path):
+                    file_size = os.path.getsize(output_path)
+                    if file_size < 10240:
+                        app_logger.error(f"Video split produced small file ({file_size} bytes)")
+                        os.remove(output_path)
+                        continue
+                    
+                    # Create chunk record
+                    chunk_id = str(uuid.uuid4())
+                    created_at = datetime.now()
+                    
+                    # For concurrent actions, use combined description
+                    action_descriptions_list = [a["actionDescription"] for a in concurrent_actions]
+                    combined_description = " AND ".join(action_descriptions_list) if is_concurrent else action_descriptions_list[0]
+                    
+                    await postgres_db.insert_data(
+                        Chunk,
+                        id=chunk_id,
+                        video_id=video_metadata.id,
+                        name=output_filename,
+                        action=combined_description,
+                        mime_type="video/mp4",
+                        file_size=file_size,
+                        created_at=created_at,
+                        updated_at=created_at,
+                    )
+                    
+                    # Create annotation for each action in this segment
+                    for action_info in concurrent_actions:
+                        await postgres_db.insert_data(
+                            Annotation,
+                            id=str(uuid.uuid4()),
+                            video_id=video_metadata.id,
+                            chunk_id=chunk_id,
+                            start_time=start_time,
+                            end_time=end_time,
+                            action_index=action_info["actionIndex"],
+                            action_description=action_info["actionDescription"],
+                            created_at=created_at,
+                            updated_at=created_at,
+                        )
+                    
+                    result_clips.append({
+                        "id": chunk_id,
+                        "filename": output_filename,
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "duration": end_time - start_time,
+                        "action_indices": action_indices,
+                        "action_descriptions": action_descriptions_list,
+                        "is_concurrent": is_concurrent,
+                        "timeline_order": timeline_order,
+                        "created_at": created_at,
+                    })
+                    
+                    annotation_data.append({
+                        "chunk": f"chunk #{timeline_order}",
+                        "actions": [idx + 1 for idx in action_indices],
+                        "descriptions": action_descriptions_list,
+                        "is_concurrent": is_concurrent,
+                        "start_timestamp": start_time,
+                        "end_timestamp": end_time,
+                        "chunk_name": output_filename,
+                    })
+                    
+            except Exception as e:
+                app_logger.error(f"Error processing concurrent segment {i}: {str(e)}")
+                if os.path.exists(output_path):
+                    os.remove(output_path)
+                continue
+        
+        # Save annotation JSON and return
+        if result_clips:
+            annotation_filename = f"{video_name_without_ext}_annotation.json"
+            annotation_file_path = os.path.join(clips_subfolder, annotation_filename)
+            with open(annotation_file_path, "w", encoding="utf-8") as f:
+                json.dump(annotation_data, f, indent=2, ensure_ascii=False)
+            app_logger.info(f"Saved concurrent annotation file with {len(annotation_data)} entries")
+        
+        return result_clips
+
+    # SINGLE-OPERATOR MODE: Original sequential processing
     # Track repetition count for each actionIndex and timeline order
     action_repetition_count = {}  # Track how many times each actionIndex appears
     timeline_order = 0  # Track the overall timeline order (z component)

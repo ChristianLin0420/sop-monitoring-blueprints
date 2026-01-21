@@ -23,7 +23,7 @@ from pathlib import Path
 
 import cv2
 
-from .cfg.bcq import QUESTION_TEMPLATE
+from .cfg.bcq import QUESTION_TEMPLATE, QUESTION_TEMPLATE_CONCURRENT
 from .utils import const
 from .utils.annotation_template import dynamic_meta, llava_video
 from .utils.helper import (
@@ -55,6 +55,7 @@ def prepare_sample_qas(action_json):
         if not i == len(all_actions):
             choices += const.LINE_BREAK
 
+    # Unified question template (action-focused, operator-agnostic)
     logging.info(f"Create BCQ config question: {const.QUESTION}.txt\n{QUESTION_TEMPLATE}")
     write_txt(os.path.join(config_root, const.QUESTION + ".txt"), QUESTION_TEMPLATE)
 
@@ -94,49 +95,65 @@ def process_trunks(
 
     anns = []
     all_videos = sorted(glob.glob(os.path.join(video_root, f"{video}/*.{video_ext}")))
-    yn_seq = [const.YES] * args.pos_cnt + [const.NO] * args.neg_cnt
 
     video_out_root = os.path.join(output_root, video)
 
     create_dir(video_out_root)
     logging.info(args.choices)
+    
     for cur_video in all_videos:
-        # note that bcq's i is 0-indexed for action.json index position, other mcq / gqa's i in 1-indexed
-        i = int(cur_video.split("/")[-1].split(".")[0].split(const.VIDEO_ACTION_SEP)[0]) - 1
-
-        # skip excluded actions
-        if (i + 1) in args.exclude_actions:
-            logging.info(f"Skip excluded action in Config to BCQ: {i + 1}")
+        video_basename = os.path.basename(cur_video)
+        action_part = video_basename.split(".")[0].split(const.VIDEO_ACTION_SEP)[0]
+        
+        # Parse action indices from video filename
+        # Single action: "01_video.mp4" -> [0]
+        # Concurrent: "01-03_video.mp4" -> [0, 2]
+        if "-" in action_part:
+            action_indices = [int(a) - 1 for a in action_part.split("-")]
+            logging.info(f"Concurrent action video: {video_basename}, actions: {[i+1 for i in action_indices]}")
+        else:
+            action_indices = [int(action_part) - 1]
+        
+        # skip if any action is excluded
+        if any((i + 1) in args.exclude_actions for i in action_indices):
+            logging.info(f"Skip excluded action in Config to BCQ: {[i+1 for i in action_indices]}")
             continue
 
         frame_cnts = [int(cv2.VideoCapture(cur_video).get(cv2.CAP_PROP_FRAME_COUNT))]
-        cur_choices = copy.deepcopy(args.choices)
-        pos_choice = cur_choices.pop(i)
-
-        for yn in yn_seq:
-            if yn == const.YES:
-                human = args.human_prompts.replace(const.STEP_TOKEN, pos_choice) + "?"
-                gpt = f"Yes, the {args.subject} is {pos_choice}."
-            elif yn == const.NO:
-                neg_choice = random.choice(cur_choices)
-                human = args.human_prompts.replace(const.STEP_TOKEN, neg_choice) + "?"
-                gpt = f"No, the {args.subject} is {pos_choice}."
-
-            # generate labels
+        
+        # UNIFIED FORMAT: Same logic for single-action and concurrent videos
+        # Positive choices: actions present in the video
+        # Negative choices: actions NOT present in the video
+        pos_choices = [args.choices[i] for i in action_indices]
+        neg_choices = [c for j, c in enumerate(args.choices) if j not in action_indices]
+        
+        # Generate positive samples for ALL actions in this video
+        for pos_choice in pos_choices:
+            human = args.human_prompts.replace(const.STEP_TOKEN, pos_choice) + "?"
+            gpt = f"Yes, {pos_choice} is being performed."
             anns.append(
                 assemble_anns(
-                    os.path.basename(cur_video),
-                    gpt,
-                    human,
-                    min_frames,
-                    max_frames,
-                    frame_cnts,
-                    frames_upperbound,
-                    dynamic_sample,
+                    video_basename, gpt, human, min_frames, max_frames,
+                    frame_cnts, frames_upperbound, dynamic_sample,
+                )
+            )
+        
+        # Generate negative samples (scaled by neg_cnt per positive action)
+        num_neg_samples = args.neg_cnt * len(pos_choices)
+        for _ in range(num_neg_samples):
+            if neg_choices:
+                neg_choice = random.choice(neg_choices)
+                human = args.human_prompts.replace(const.STEP_TOKEN, neg_choice) + "?"
+                gpt = f"No, {neg_choice} is not being performed."
+                anns.append(
+                    assemble_anns(
+                        video_basename, gpt, human, min_frames, max_frames,
+                        frame_cnts, frames_upperbound, dynamic_sample,
                 )
             )
 
-    for i, video in enumerate(all_videos):
+    # Copy all videos to output directory
+    for video in all_videos:
         shutil.copyfile(video, os.path.join(video_out_root, os.path.basename(video)))
 
     return anns
@@ -197,14 +214,12 @@ if __name__ == "__main__":
 
     create_dir(args.output_root)
 
-    # load question and choices
+    # load question and choices (unified format for both single and two-operator modes)
     question_txt = os.path.join(args.config_root, f"{const.QUESTION}.txt")
     choices_txt = os.path.join(args.config_root, f"{const.CHOICES}.txt")
 
     args.human_prompts = read_txt(question_txt).replace("\\n", "\n")  # not sure why \n would become \\n
     args.choices = read_txt(choices_txt).split(const.LINE_BREAK)
-
-    args.human_prompts = args.human_prompts.replace(const.SUBJECT_TOKEN, args.subject)
 
     # load all available videos
     all_videos = os.listdir(args.video_root)

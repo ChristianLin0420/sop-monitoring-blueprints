@@ -23,13 +23,20 @@ from pathlib import Path
 
 import cv2
 
-from .cfg.gqa import ANSWERS_TEMPLATE, QUESTION_TEMPLATE
+from .cfg.gqa import (
+    ANSWERS_TEMPLATE,
+    QUESTION_TEMPLATE,
+    QUESTION_TEMPLATE_CONCURRENT,
+    ANSWERS_TEMPLATE_CONCURRENT,
+)
 from .utils import const
 from .utils.annotation_template import dynamic_meta, llava_video
 from .utils.helper import (
     clean_sentence,
     create_dir,
     dump_json,
+    format_concurrent_actions,
+    parse_video_action_indices,
     read_json,
     read_txt,
     str2bool,
@@ -42,6 +49,46 @@ from .utils.logger import logging
 GOLDEN_QA_SEP = "\n"
 Q_START = "Question:"
 A_START = "Answer:"
+
+
+def get_action_descriptions(action_indices, action_json_path):
+    """Get action descriptions for given indices from action.json.
+
+    Args:
+        action_indices (List[int]): List of action indices (1-based)
+        action_json_path (str): Path to action.json file
+
+    Returns:
+        List[str]: List of action description strings
+    """
+    all_actions = read_json(action_json_path)[const.ACTION_JSON_KEY]
+    descriptions = []
+    for idx in action_indices:
+        if 1 <= idx <= len(all_actions):
+            descriptions.append(all_actions[idx - 1])  # Convert to 0-based
+        else:
+            logging.warning(f"Action index {idx} out of range")
+            descriptions.append(f"action {idx}")
+    return descriptions
+
+
+def generate_concurrent_qa(action_indices, action_descriptions):
+    """Generate QA pair for concurrent actions.
+
+    Args:
+        action_indices (List[int]): List of action indices
+        action_descriptions (List[str]): List of action descriptions
+
+    Returns:
+        Tuple[str, str]: (question, answer)
+    """
+    # Format: "(1) picking up item (3) inspecting label"
+    formatted_steps = format_concurrent_actions(action_descriptions, action_indices)
+
+    question = QUESTION_TEMPLATE_CONCURRENT
+    answer = ANSWERS_TEMPLATE_CONCURRENT.replace(const.STEPS_TOKEN, formatted_steps)
+
+    return question, answer
 
 
 def prepare_golden_qas(action_json):
@@ -125,12 +172,33 @@ def process_gqa(
 
     for cur_video in all_videos:
         vid_basename = Path(cur_video).stem
-        cur_action = int(vid_basename.split(const.VIDEO_ACTION_SEP)[0])
 
-        # skip excluded actions
-        if cur_action in args.exclude_actions:
-            logging.info(f"Skip excluded action in Golden GQA to GQA: {cur_action}")
+        # Parse action indices - respects two_operator_mode toggle
+        action_indices, is_concurrent = parse_video_action_indices(
+            vid_basename,
+            two_operator_mode=args.two_operator_mode
+        )
+
+        # Skip if no valid actions (e.g., concurrent video when toggle is OFF)
+        if not action_indices:
+            logging.info(f"Skip video {vid_basename} - concurrent format not supported in single-operator mode")
             continue
+
+        # Skip if any action is in exclude list
+        if any(idx in args.exclude_actions for idx in action_indices):
+            logging.info(f"Skip excluded action(s) in Golden GQA to GQA: {action_indices}")
+            continue
+
+        frame_cnts = [int(cv2.VideoCapture(cur_video).get(cv2.CAP_PROP_FRAME_COUNT))]
+
+        if is_concurrent and args.two_operator_mode:
+            # === TWO-OPERATOR MODE: CONCURRENT ACTIONS ===
+            action_descriptions = get_action_descriptions(action_indices, args.action_json)
+            qst, ans = generate_concurrent_qa(action_indices, action_descriptions)
+            logging.info(f"Concurrent QA for {vid_basename}: Q={qst}, A={ans}")
+        else:
+            # === ORIGINAL SINGLE-OPERATOR MODE ===
+            cur_action = action_indices[0]
 
         # get corresponding sample qa file
         sample_qa_file = os.path.join(args.golden_qa_root, f"{const.ACTION}{cur_action}.txt")
@@ -140,8 +208,6 @@ def process_gqa(
 
         all_qa = process_qa(sample_qa_file)[0]
         logging.info(all_qa)
-
-        frame_cnts = [int(cv2.VideoCapture(cur_video).get(cv2.CAP_PROP_FRAME_COUNT))]
 
         # only support one golden qa set for now
         qst = all_qa[0]
@@ -161,7 +227,7 @@ def process_gqa(
             )
         )
 
-    for i, cur_video in enumerate(all_videos):
+    for cur_video in all_videos:
         shutil.copyfile(cur_video, os.path.join(video_out_root, os.path.basename(cur_video)))
 
     return anns
@@ -216,6 +282,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--exclude-action", type=str, default="", help="actions to exclude from sequential actions chunks"
     )
+    parser.add_argument(
+        "--two-operator-mode",
+        type=str2bool,
+        default=False,
+        help="Enable two-operator mode for concurrent action handling"
+    )
     args = parser.parse_args()
 
     # split exclude action into a list of int
@@ -223,6 +295,10 @@ if __name__ == "__main__":
         args.exclude_actions = [int(action) for action in args.exclude_action.split(const.VIDEO_ACTION_SEP)]
     else:
         args.exclude_actions = []
+
+    # Validate: action-json required when two-operator mode is ON
+    if args.two_operator_mode and args.action_json == "":
+        raise ValueError("Must provide 'action-json' when two-operator-mode is enabled.")
 
     # check if any of sample-qa-root or action json is provided
     if args.golden_qa_root == "" and args.action_json == "":
@@ -235,6 +311,12 @@ if __name__ == "__main__":
         # process action json into sample qa files format
         created_golden_qa_root = prepare_golden_qas(args.action_json)
         args.golden_qa_root = created_golden_qa_root
+
+    # Log two-operator mode status
+    if args.two_operator_mode:
+        logging.info("Two-operator mode ENABLED - concurrent actions will be processed.")
+    else:
+        logging.info("Two-operator mode DISABLED - only single actions will be processed.")
 
     create_dir(args.output_root)
 

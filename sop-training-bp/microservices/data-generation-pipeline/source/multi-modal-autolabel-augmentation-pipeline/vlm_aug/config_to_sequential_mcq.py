@@ -24,7 +24,7 @@ from pathlib import Path
 import cv2
 from moviepy.editor import VideoFileClip, concatenate_videoclips
 
-from .cfg.mcq import QUESTION_TEMPLATE
+from .cfg.mcq import QUESTION_TEMPLATE, QUESTION_TEMPLATE_CONCURRENT
 from .utils import const
 from .utils.annotation_template import dynamic_meta, llava_video
 from .utils.helper import (
@@ -57,10 +57,11 @@ def prepare_sample_qas(action_json):
             choices += const.LINE_BREAK
 
     choices = choices.strip()
+    
+    # Unified question format for both single-operator and two-operator modes
+    # Focus: recognize which actions are present (not temporal order)
     question = (
-        QUESTION_TEMPLATE.replace(const.STEP_TOKEN, f"{len(all_actions)}").replace(
-            const.SUBJECT_TOKEN, const.DEFAULT_SUBJECT
-        )
+        QUESTION_TEMPLATE.replace(const.STEP_TOKEN, f"{len(all_actions)}")
         + choices
     )
 
@@ -73,13 +74,25 @@ def prepare_sample_qas(action_json):
     return config_root
 
 
-def assemble_anns(index, video_name, min_frames, max_frames, frame_cnts, frames_upperbound, dynamic_sample, args):
+def assemble_anns(index, video_name, min_frames, max_frames, frame_cnts, frames_upperbound, dynamic_sample, args, is_concurrent=False):
+    """Assemble annotation for MCQ format.
+    
+    Args:
+        index: List of action indices (1-based)
+        video_name: Name of the video file
+        min_frames, max_frames, frame_cnts, frames_upperbound, dynamic_sample: Frame sampling params
+        args: Arguments containing choices and prompts
+        is_concurrent: Legacy parameter, no longer affects output format
+    """
     if frames_upperbound > 0:
         max_frames = frames_upperbound // len(frame_cnts)
 
     smallest_frame_cnts = min(frame_cnts)
     selected_choices = [args.choices[i - 1] for i in index]
-    # assemble gpt response
+    
+    # UNIFIED FORMAT: Just list actions present in the video
+    # Same format for single, sequential merged, and concurrent videos
+    # No "then", no "AND" - just space-separated action choices
     gpt = " ".join(selected_choices)
 
     # assemble output qa label
@@ -100,6 +113,56 @@ def assemble_anns(index, video_name, min_frames, max_frames, frame_cnts, frames_
     return qa_label
 
 
+def _get_timeline_index(video_path):
+    """Extract timeline index from video filename.
+    
+    Format: <action>_<video_name>_<dup>_<timeline_index>.<ext>
+    Example: 01_video_1_2.mp4 -> timeline_index = 2
+    """
+    return int(os.path.basename(video_path).split(".")[-2].split("_")[-1])
+
+
+def _get_action_part(video_path):
+    """Extract action part from video filename.
+    
+    Returns the raw action string (e.g., "01" or "01-03" for concurrent).
+    """
+    return os.path.basename(video_path).split(const.VIDEO_ACTION_SEP)[0]
+
+
+def _get_action_indices(video_path):
+    """Extract all action indices from video filename.
+    
+    For single action: "01_video.mp4" -> [1]
+    For concurrent: "01-03_video.mp4" -> [1, 3]
+    """
+    action_part = _get_action_part(video_path)
+    if "-" in action_part:
+        return [int(a) for a in action_part.split("-")]
+    else:
+        return [int(action_part)]
+
+
+def _is_concurrent(video_path):
+    """Check if video represents concurrent actions."""
+    return "-" in _get_action_part(video_path)
+
+
+def _format_action_for_merge(video_path):
+    """Format action part for merged filename.
+    
+    Single action: "01_video.mp4" -> "1"
+    Concurrent: "01-03_video.mp4" -> "(1-3)"
+    """
+    action_part = _get_action_part(video_path)
+    if "-" in action_part:
+        # Concurrent action - wrap in parentheses
+        indices = [int(a) for a in action_part.split("-")]
+        return "(" + "-".join(map(str, indices)) + ")"
+    else:
+        return str(int(action_part))
+
+
 def trunk_merging(
     video_root,
     video,
@@ -118,41 +181,75 @@ def trunk_merging(
 
     # sort by the name.split(".")[-2].split("_")[-1], which is the timeline index
     # video file naming convention: <action_number>_<video_name>_<duplication_cnt>_<timeline_index>.<video_ext>
+    # For concurrent actions: <action1>-<action2>_<video_name>_<duplication_cnt>_<timeline_index>.<video_ext>
     all_videos = sorted(
         glob.glob(os.path.join(video_root, f"{video}/*.{video_ext}")),
         key=lambda x: int(os.path.basename(x).split(".")[-2].split("_")[-1]),
     )
-    filtered_all_videos = [
-        vid
-        for vid in all_videos
-        if int(os.path.basename(vid).split(const.VIDEO_ACTION_SEP)[0]) not in args.exclude_actions
-    ]
+    
+    # Filter out excluded actions
+    filtered_videos = []
+    for vid in all_videos:
+        action_indices = _get_action_indices(vid)
+        if not any(idx in args.exclude_actions for idx in action_indices):
+            filtered_videos.append(vid)
+    
     seen = {}
 
     video_basename = f"{video}.{video_ext}"
     video_out_root = os.path.join(output_root, video)
     create_dir(video_out_root)
 
-    # process chunks with multiple actions
-    for i, cur_video in enumerate(filtered_all_videos):
+    # Process sequential merge chunks (ALL videos including concurrent ones)
+    # IMPORTANT: Only merge videos that are TEMPORALLY CONSECUTIVE in the original timeline
+    for i, cur_video in enumerate(filtered_videos):
         for chunk_len in range(2, max_length + 1):
-            if i + chunk_len > len(filtered_all_videos):
+            if i + chunk_len > len(filtered_videos):
                 # break if the end_idx exceed the last action
                 break
 
-            video_files = filtered_all_videos[i : i + chunk_len]
-            index = [int(os.path.basename(video).split(const.VIDEO_ACTION_SEP)[0]) for video in video_files]
-            prefix = "-".join(map(str, index))
+            video_files = filtered_videos[i : i + chunk_len]
+            
+            # CHECK: Verify videos are temporally consecutive in original timeline
+            # This prevents merging non-adjacent chunks (e.g., chunk2 + chunk5) which causes video jumps
+            timeline_indices = [_get_timeline_index(v) for v in video_files]
+            is_consecutive = all(
+                timeline_indices[j] + 1 == timeline_indices[j + 1]
+                for j in range(len(timeline_indices) - 1)
+            )
+            
+            if not is_consecutive:
+                # Skip merging non-consecutive chunks to avoid video jumps
+                logging.info(f"Skipping non-consecutive merge: timeline indices {timeline_indices}")
+                continue
+            
+            # Build prefix using proper formatting:
+            # - Single action: "1"
+            # - Concurrent action: "(1-3)"
+            # - Merged: "1-(1-3)" or "(1-3)-2" or "(1-3)-(2-4)"
+            prefix_parts = [_format_action_for_merge(v) for v in video_files]
+            prefix = "-".join(prefix_parts)
+            
+            # Collect all action indices for annotation
+            all_action_indices = []
+            for v in video_files:
+                all_action_indices.extend(_get_action_indices(v))
+            # Remove duplicates but preserve order for annotation
+            unique_indices = list(dict.fromkeys(all_action_indices))
+            
+            # Skip if already processed (avoid duplicates)
+            if prefix in seen:
+                continue
 
-            frame_cnts = [int(cv2.VideoCapture(video).get(cv2.CAP_PROP_FRAME_COUNT)) for video in video_files]
-            clips = [VideoFileClip(video) for video in video_files]
+            frame_cnts = [int(cv2.VideoCapture(v).get(cv2.CAP_PROP_FRAME_COUNT)) for v in video_files]
+            clips = [VideoFileClip(v) for v in video_files]
             final_clip = concatenate_videoclips(clips, method="compose")
             final_clip.write_videofile(os.path.join(video_out_root, f"{prefix}_{video_basename}"), logger=None, verbose=False)
 
-            # generate labels
+            # generate labels using all unique action indices
             anns.append(
                 assemble_anns(
-                    index,
+                    unique_indices,
                     f"{prefix}_{video_basename}",
                     min_frames,
                     max_frames,
@@ -162,18 +259,23 @@ def trunk_merging(
                     args,
                 )
             )
-            seen[f"{prefix}"] = True
+            seen[prefix] = True
+            logging.info(f"Merged: {prefix}_{video_basename} with actions {unique_indices}")
 
-    # process chunks with 1 action only
-    for i, video in enumerate(all_videos):
-        cur_action = int(os.path.basename(video).split(const.VIDEO_ACTION_SEP)[0])
+    # Process ALL videos as standalone entries (both single and concurrent)
+    for vid in filtered_videos:
+        video_basename_local = os.path.basename(vid)
+        action_indices = _get_action_indices(vid)
+        
+        if _is_concurrent(vid):
+            logging.info(f"Processing concurrent action video: {video_basename_local}, actions: {action_indices}")
 
-        shutil.copyfile(video, os.path.join(video_out_root, os.path.basename(video)))
-        cur_frame_cnt = cv2.VideoCapture(video).get(cv2.CAP_PROP_FRAME_COUNT)
+        shutil.copyfile(vid, os.path.join(video_out_root, video_basename_local))
+        cur_frame_cnt = cv2.VideoCapture(vid).get(cv2.CAP_PROP_FRAME_COUNT)
         anns.append(
             assemble_anns(
-                [cur_action],
-                os.path.basename(video),
+                action_indices,
+                video_basename_local,
                 min_frames,
                 max_frames,
                 [cur_frame_cnt],
@@ -185,7 +287,7 @@ def trunk_merging(
 
     logging.info(f"PID: {os.getpid()}")
     logging.info(f"Seen: {seen}")
-    logging.info(f"All source videos: {all_videos}")
+    logging.info(f"Total videos processed: {len(filtered_videos)}")
     return anns
 
 
@@ -261,7 +363,7 @@ if __name__ == "__main__":
 
     create_dir(args.output_root)
 
-    # load question and choices
+    # load question and choices (unified format for both single and two-operator modes)
     question_txt = os.path.join(args.config_root, f"{const.QUESTION}.txt")
     choices_txt = os.path.join(args.config_root, f"{const.CHOICES}.txt")
 

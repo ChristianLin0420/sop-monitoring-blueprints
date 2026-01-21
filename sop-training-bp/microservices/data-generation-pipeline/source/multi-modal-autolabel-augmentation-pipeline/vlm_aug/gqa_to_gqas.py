@@ -24,7 +24,12 @@ from pathlib import Path
 import cv2
 from openai import OpenAI
 
-from .cfg.gqa import ANSWERS_TEMPLATE, QUESTION_TEMPLATE
+from .cfg.gqa import (
+    ANSWERS_TEMPLATE,
+    QUESTION_TEMPLATE,
+    QUESTION_TEMPLATE_CONCURRENT,
+    ANSWERS_TEMPLATE_CONCURRENT,
+)
 from .cfg.llm import llm_cfg
 from .utils import const
 from .utils.annotation_template import dynamic_meta, llava_video
@@ -32,6 +37,8 @@ from .utils.helper import (
     clean_sentence,
     create_dir,
     dump_json,
+    format_concurrent_actions,
+    parse_video_action_indices,
     read_json,
     read_txt,
     str2bool,
@@ -80,6 +87,56 @@ def prepare_sample_qas(action_json):
         write_txt(os.path.join(sample_qa_root, const.ACTION + f"{i}.txt"), content)
 
     return sample_qa_root
+
+
+def get_action_descriptions(action_indices, action_json_path):
+    """Get action descriptions for given indices from action.json.
+
+    Args:
+        action_indices (List[int]): List of action indices (1-based)
+        action_json_path (str): Path to action.json file
+
+    Returns:
+        List[str]: List of action description strings
+    """
+    all_actions = read_json(action_json_path)[const.ACTION_JSON_KEY]
+    descriptions = []
+    for idx in action_indices:
+        if 1 <= idx <= len(all_actions):
+            descriptions.append(all_actions[idx - 1])  # Convert to 0-based
+        else:
+            logging.warning(f"Action index {idx} out of range")
+            descriptions.append(f"action {idx}")
+    return descriptions
+
+
+def prepare_concurrent_sample_qa(action_indices, action_descriptions, sample_qa_root):
+    """Prepare sample QA file for concurrent actions.
+
+    Args:
+        action_indices (List[int]): List of action indices (e.g., [1, 3])
+        action_descriptions (List[str]): List of action description strings
+        sample_qa_root (str): Root directory for sample QA files
+
+    Returns:
+        str: Path to the created sample QA file
+    """
+    # Format concurrent steps
+    formatted_steps = format_concurrent_actions(action_descriptions, action_indices)
+
+    question = QUESTION_TEMPLATE_CONCURRENT
+    answer = ANSWERS_TEMPLATE_CONCURRENT.replace(const.STEPS_TOKEN, formatted_steps)
+
+    content = question + const.LINE_BREAK + answer
+
+    # Create filename for concurrent actions (e.g., "action1-3.txt")
+    concurrent_filename = f"{const.ACTION}{'-'.join(map(str, action_indices))}.txt"
+    concurrent_qa_path = os.path.join(sample_qa_root, concurrent_filename)
+
+    write_txt(concurrent_qa_path, content)
+    logging.info(f"Create concurrent sample qa: {concurrent_filename}\nQ: {question}\nA: {answer}\n")
+
+    return concurrent_qa_path
 
 
 def prep_sys_prompts():
@@ -193,12 +250,34 @@ def process_gqa(
 
     for cur_video in all_videos:
         vid_basename = Path(cur_video).stem
-        cur_action = int(vid_basename.split(const.VIDEO_ACTION_SEP)[0])
 
-        # skip excluded actions
-        if cur_action in args.exclude_actions:
-            logging.info(f"Skip excluded action in GQA to GQAs: {cur_action}")
+        # Parse action indices - respects two_operator_mode toggle
+        action_indices, is_concurrent = parse_video_action_indices(
+            vid_basename,
+            two_operator_mode=args.two_operator_mode
+        )
+
+        # Skip if no valid actions (e.g., concurrent video when toggle is OFF)
+        if not action_indices:
+            logging.info(f"Skip video {vid_basename} - concurrent format not supported in single-operator mode")
             continue
+
+        # Skip if any action is in exclude list
+        if any(idx in args.exclude_actions for idx in action_indices):
+            logging.info(f"Skip excluded action(s) in GQA to GQAs: {action_indices}")
+            continue
+
+        # Determine sample QA file path
+        if is_concurrent and args.two_operator_mode:
+            # === TWO-OPERATOR MODE: CONCURRENT ACTIONS ===
+            action_descriptions = get_action_descriptions(action_indices, args.action_json)
+            sample_qa_file = prepare_concurrent_sample_qa(
+                action_indices, action_descriptions, args.sample_qa_root
+            )
+            logging.info(f"Processing concurrent video: {vid_basename} with actions {action_indices}")
+        else:
+            # === ORIGINAL SINGLE-OPERATOR MODE ===
+            cur_action = action_indices[0]
 
         # get corresponding sample qa file
         sample_qa_file = os.path.join(args.sample_qa_root, f"{const.ACTION}{cur_action}.txt")
@@ -237,7 +316,7 @@ def process_gqa(
                 )
             )
 
-    for i, cur_video in enumerate(all_videos):
+    for cur_video in all_videos:
         shutil.copyfile(cur_video, os.path.join(video_out_root, os.path.basename(cur_video)))
 
     return anns
@@ -318,6 +397,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--exclude-action", type=str, default="", help="actions to exclude from sequential actions chunks"
     )
+    parser.add_argument(
+        "--two-operator-mode",
+        type=str2bool,
+        default=False,
+        help="Enable two-operator mode for concurrent action handling"
+    )
     args = parser.parse_args()
 
     # split exclude action into a list of int
@@ -325,6 +410,10 @@ if __name__ == "__main__":
         args.exclude_actions = [int(action) for action in args.exclude_action.split(const.VIDEO_ACTION_SEP)]
     else:
         args.exclude_actions = []
+
+    # Validate: action-json required when two-operator mode is ON
+    if args.two_operator_mode and args.action_json == "":
+        raise ValueError("Must provide 'action-json' when two-operator-mode is enabled.")
 
     # assert if api-key is provided, if not, then must provide local-llm-url
     assert not (args.local_llm_url == "" and args.api_key == ""), (
@@ -350,6 +439,12 @@ if __name__ == "__main__":
         # process action json into sample qa files format
         created_sample_qa_root = prepare_sample_qas(args.action_json)
         args.sample_qa_root = created_sample_qa_root
+
+    # Log two-operator mode status
+    if args.two_operator_mode:
+        logging.info("Two-operator mode ENABLED - concurrent actions will be processed.")
+    else:
+        logging.info("Two-operator mode DISABLED - only single actions will be processed.")
 
     create_dir(args.output_root)
     create_dir(os.path.join(args.output_root, LLM_OUT_ROOT))

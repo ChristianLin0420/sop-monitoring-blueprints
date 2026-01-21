@@ -15,7 +15,7 @@ import argparse
 import json
 import os
 import re
-from typing import List
+from typing import List, Tuple
 
 
 def create_dir(path: str):
@@ -174,3 +174,77 @@ def custom_sort_key(filename: str, keyword: str, ext: str, sep: str = "_") -> tu
     suffix_number = int(suffix[0]) if suffix else 0
 
     return (action_number, suffix_number)
+
+
+# ============================================================================
+# Two-Operator Mode Helper Functions
+# ============================================================================
+
+# Separator for concurrent action indices in filename (e.g., "01-03" uses "-")
+CONCURRENT_ACTION_SEP = "-"
+
+
+def parse_video_action_indices(
+    video_basename: str,
+    action_sep: str = "_",
+    two_operator_mode: bool = False
+) -> Tuple[List[int], bool]:
+    """Parse action indices from video filename, handling both single and concurrent formats.
+
+    Args:
+        video_basename (str): Video filename without extension (e.g., "01_video" or "01-03_video")
+        action_sep (str): Separator between action part and "video" keyword (default "_")
+        two_operator_mode (bool): Whether two-operator mode is enabled
+
+    Returns:
+        Tuple[List[int], bool]: (list of action indices, is_concurrent flag)
+
+    Behavior:
+        - two_operator_mode=False: Only parses single action format, skips concurrent
+        - two_operator_mode=True: Parses both single and concurrent formats
+
+    Examples:
+        two_operator_mode=False:
+            "01_video" -> ([1], False)
+            "01-03_video" -> ([], False)  # Skipped - invalid in single-op mode
+
+        two_operator_mode=True:
+            "01_video" -> ([1], False)
+            "01-03_video" -> ([1, 3], True)
+            "02-05-07_video" -> ([2, 5, 7], True)
+    """
+    # Extract the action part before "_video"
+    action_part = video_basename.split(action_sep)[0]
+
+    # Check if it contains concurrent action separator
+    if CONCURRENT_ACTION_SEP in action_part:
+        if two_operator_mode:
+            # Concurrent actions: "01-03" -> [1, 3]
+            action_indices = [int(idx) for idx in action_part.split(CONCURRENT_ACTION_SEP)]
+            return action_indices, True
+        else:
+            # Two-operator mode is OFF - skip concurrent videos
+            return [], False
+    else:
+        # Single action: "01" -> [1]
+        return [int(action_part)], False
+
+
+def format_concurrent_actions(action_descriptions: List[str], action_indices: List[int]) -> str:
+    """Format multiple action descriptions for concurrent actions.
+
+    Args:
+        action_descriptions (List[str]): List of action description strings
+        action_indices (List[int]): List of action indices (1-based)
+
+    Returns:
+        str: Formatted string like "(1) picking up item (3) inspecting label"
+    """
+    formatted_parts = []
+    for idx, desc in zip(action_indices, action_descriptions):
+        # Clean and lowercase the description
+        cleaned = clean_sentence(desc)
+        cleaned = cleaned[0].lower() + cleaned[1:] if cleaned else cleaned
+        formatted_parts.append(f"({idx}) {cleaned}")
+
+    return " ".join(formatted_parts)

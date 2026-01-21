@@ -10,6 +10,8 @@
 
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Form, Button, Alert, Card, Row, Col, ProgressBar } from 'react-bootstrap';
+import Slider from 'rc-slider';
+import 'rc-slider/assets/index.css';
 
 // Use nginx proxy path to avoid CORS issues
 const API_BASE_URL = '/api/annotation';
@@ -22,10 +24,18 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
   const [message, setMessage] = useState('');
   const [videoDuration, setVideoDuration] = useState(0);
   const [fps, setFps] = useState(30);
+  
+  // Two-operator mode: allows overlapping timestamps for concurrent actions
+  const [twoOperatorMode, setTwoOperatorMode] = useState(false);
+  
+  // Continuous coverage: auto-snap to prevent gaps in timeline (only active in two-operator mode)
+  const [continuousCoverage, setContinuousCoverage] = useState(true);
 
   // Simplified preview system with direct video elements
   const videoRef = useRef(null);
-  const [videoElements, setVideoElements] = useState([]);
+  // Dual video elements for two-operator mode: one for start frame, one for end frame
+  const [startVideoElements, setStartVideoElements] = useState([]);
+  const [endVideoElements, setEndVideoElements] = useState([]);
   const timeUpdateThrottleRef = useRef(null);
   // Track seeks and metadata readiness per mini preview
   const seekInFlightRef = useRef({});
@@ -34,29 +44,24 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
   // Calculate frame-based time step
   const frameTimeStep = 1 / fps;
 
-  // Simplified preview update - just seek the video directly
-  const updatePreview = useCallback(async (index, targetTime) => {
-    const videoEl = videoElements[index];
+  // Helper function to seek a video element to a specific time
+  const seekVideoToTime = useCallback(async (videoEl, targetTime, refKey) => {
     if (!videoEl?.current) return;
 
     const video = videoEl.current;
 
     try {
-      // If metadata isn't ready yet, defer seeking to the onLoadedMetadata path
-      const hasMeta = (video.readyState >= 1 && Number.isFinite(video.duration)) || metadataReadyRef.current[index];
+      const hasMeta = (video.readyState >= 1 && Number.isFinite(video.duration));
       if (!hasMeta) return;
 
-      // Clamp only if we know a finite duration
-      const knownDuration = Number.isFinite(video.duration)
-        ? video.duration
-        : (Number.isFinite(videoDuration) ? videoDuration : undefined);
+      const knownDuration = Number.isFinite(video.duration) ? video.duration : videoDuration;
       const clampedTime = knownDuration !== undefined
         ? Math.max(0, Math.min(Number(targetTime) || 0, knownDuration))
         : Math.max(0, Number(targetTime) || 0);
 
-      // Avoid overlapping seeks; wait for seek completion
-      if (seekInFlightRef.current[index]) return;
-      seekInFlightRef.current[index] = true;
+      // Avoid overlapping seeks
+      if (seekInFlightRef.current[refKey]) return;
+      seekInFlightRef.current[refKey] = true;
 
       await new Promise((resolve) => {
         const done = () => {
@@ -70,13 +75,87 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
       });
 
     } catch (error) {
-      console.warn('Failed to update preview:', error);
+      console.warn('Failed to seek video:', error);
     } finally {
-      seekInFlightRef.current[index] = false;
+      seekInFlightRef.current[refKey] = false;
     }
-  }, [videoElements, videoDuration]);
+  }, [videoDuration]);
+
+  // Update START preview for a specific block
+  const updateStartPreview = useCallback(async (index, targetTime) => {
+    const videoEl = startVideoElements[index];
+    await seekVideoToTime(videoEl, targetTime, `start_${index}`);
+  }, [startVideoElements, seekVideoToTime]);
+
+  // Update END preview for a specific block
+  const updateEndPreview = useCallback(async (index, targetTime) => {
+    const videoEl = endVideoElements[index];
+    await seekVideoToTime(videoEl, targetTime, `end_${index}`);
+  }, [endVideoElements, seekVideoToTime]);
+
+  // Legacy updatePreview for single-operator mode (uses end video element)
+  const updatePreview = useCallback(async (index, targetTime) => {
+    await updateEndPreview(index, targetTime);
+  }, [updateEndPreview]);
+
+  // Handler for range slider (two-operator mode) - sets both start and end times
+  // Implements smart snapping to prevent gaps in the timeline
+  const handleRangeChange = useCallback((index, values) => {
+    // values is [startTime, endTime] from the range slider
+    let [newStart, newEnd] = values;
+    
+    const oldBlock = timestampBlocks[index];
+    const oldStart = oldBlock?.startTime || 0;
+    const oldEnd = oldBlock?.endTime || 0;
+    
+    // Smart snapping logic for two-operator mode with continuous coverage
+    if (twoOperatorMode && continuousCoverage) {
+      // Check if newStart falls WITHIN any other action's duration (concurrent case)
+      const isConcurrent = timestampBlocks.some((block, i) => 
+        i !== index && 
+        newStart >= block.startTime && 
+        newStart < block.endTime
+      );
+      
+      if (!isConcurrent) {
+        // newStart is NOT overlapping with any action - potential gap!
+        // Find the maximum end time of all other actions
+        const otherBlocks = timestampBlocks.filter((_, i) => i !== index);
+        
+        if (otherBlocks.length > 0) {
+          const maxPreviousEnd = Math.max(...otherBlocks.map(block => block.endTime));
+          
+          // If there's a gap (newStart > maxPreviousEnd), snap to close it
+          if (newStart > maxPreviousEnd) {
+            console.log(`Auto-snapping start from ${newStart.toFixed(3)}s to ${maxPreviousEnd.toFixed(3)}s (closing gap)`);
+            newStart = maxPreviousEnd;
+          }
+        }
+      }
+      // If isConcurrent is true, allow free positioning (this is the overlap we want!)
+    }
+    
+    const newTimestampBlocks = [...timestampBlocks];
+    newTimestampBlocks[index] = {
+      ...newTimestampBlocks[index],
+      startTime: newStart,
+      endTime: newEnd
+    };
+    setTimestampBlocks(newTimestampBlocks);
+    
+    // Update the appropriate preview(s) based on what changed
+    // With dual previews, each preview updates independently
+    if (Math.abs(newStart - oldStart) > 0.001) {
+      updateStartPreview(index, newStart);
+    }
+    if (Math.abs(newEnd - oldEnd) > 0.001) {
+      updateEndPreview(index, newEnd);
+    }
+  }, [timestampBlocks, updateStartPreview, updateEndPreview, twoOperatorMode, continuousCoverage]);
 
   // Simplified timestamp change handler with reduced debounce
+  // In single-operator mode: handles end time only (start time is auto-calculated)
+  // In two-operator mode: this is used for compatibility, but handleRangeChange is preferred
   const handleTimestampChange = useCallback((index, value) => {
     // Cancel previous timer
     if (timeUpdateThrottleRef.current) {
@@ -89,29 +168,38 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
     // Validate time is within video bounds
     const validTime = Math.max(0, Math.min(newTime, videoDuration || 100));
 
-    // Ensure timestamps are in correct order
     let finalTime = validTime;
-    if (index > 0 && validTime <= timestampBlocks[index - 1].timestamp) {
-      finalTime = timestampBlocks[index - 1].timestamp + 0.1;
+
+    // In single-operator mode: Ensure timestamps are in correct order (sequential)
+    // In two-operator mode: Allow overlapping timestamps for concurrent actions
+    if (!twoOperatorMode) {
+      if (index > 0 && validTime <= timestampBlocks[index - 1].endTime) {
+        finalTime = timestampBlocks[index - 1].endTime + 0.1;
     }
 
-    // Handle subsequent timestamps
-    if (index < timestampBlocks.length - 1 && finalTime >= timestampBlocks[index + 1].timestamp) {
-      const delta = finalTime - timestampBlocks[index].timestamp;
+      // Handle subsequent timestamps (only in single-operator mode)
+      if (index < timestampBlocks.length - 1 && finalTime >= timestampBlocks[index + 1].endTime) {
+        const delta = finalTime - timestampBlocks[index].endTime;
       for (let i = index + 1; i < timestampBlocks.length; i++) {
         newTimestampBlocks[i] = {
           ...newTimestampBlocks[i],
-          timestamp: Math.max(
-            timestampBlocks[i].timestamp + delta,
-            newTimestampBlocks[i-1].timestamp + 0.1
+            startTime: newTimestampBlocks[i-1].endTime,
+            endTime: Math.max(
+              timestampBlocks[i].endTime + delta,
+              newTimestampBlocks[i-1].endTime + 0.1
           )
         };
       }
     }
+    }
+
+    // For single-operator mode, startTime = previous endTime
+    const startTime = index === 0 ? 0 : (timestampBlocks[index - 1]?.endTime || 0);
 
     newTimestampBlocks[index] = {
       ...newTimestampBlocks[index],
-      timestamp: finalTime
+      startTime: twoOperatorMode ? newTimestampBlocks[index].startTime : startTime,
+      endTime: finalTime
     };
     setTimestampBlocks(newTimestampBlocks);
 
@@ -121,17 +209,17 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
         // Update current preview
         await updatePreview(index, finalTime);
 
-        // Update affected subsequent previews
-        if (index < timestampBlocks.length - 1 && finalTime >= timestampBlocks[index + 1].timestamp) {
+        // Update affected subsequent previews (only in single-operator mode)
+        if (!twoOperatorMode && index < timestampBlocks.length - 1 && finalTime >= timestampBlocks[index + 1].endTime) {
           for (let i = index + 1; i < timestampBlocks.length; i++) {
-            await updatePreview(i, newTimestampBlocks[i].timestamp);
+            await updatePreview(i, newTimestampBlocks[i].endTime);
           }
         }
       } catch (error) {
         console.error('Failed to update preview:', error);
       }
     }, 100); // Reduced from 300ms to 100ms for smoother response
-  }, [timestampBlocks, updatePreview, videoDuration]);
+  }, [timestampBlocks, updatePreview, videoDuration, twoOperatorMode]);
 
   // Clear timeouts when component unmounts
   const clearTimeouts = useCallback(() => {
@@ -143,7 +231,8 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
   // Reset state when video changes
   useEffect(() => {
     if (uploadedVideoId) {
-      setTimestampBlocks([{ timestamp: 0, actionIndex: 0 }]);
+      // New structure: { startTime, endTime, actionIndex }
+      setTimestampBlocks([{ startTime: 0, endTime: 0, actionIndex: 0 }]);
       clearTimeouts();
     }
   }, [uploadedVideoId, clearTimeouts]);
@@ -159,25 +248,33 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
         // Check if we have initial timestamps passed (from re-annotation)
         if (initialTimestamps && initialTimestamps.length > 0) {
              // Only initialize if we haven't modified it yet (check against default state)
-             if (timestampBlocks.length === 1 && timestampBlocks[0].timestamp === 0) {
+             if (timestampBlocks.length === 1 && timestampBlocks[0].endTime === 0) {
                  console.log("Loading initial timestamps for re-annotation:", initialTimestamps);
-                 setTimestampBlocks(initialTimestamps);
+                 // Convert old format to new format if needed
+                 const convertedBlocks = initialTimestamps.map((ts, idx) => ({
+                   startTime: ts.startTime !== undefined ? ts.startTime : (idx === 0 ? 0 : initialTimestamps[idx-1].timestamp || initialTimestamps[idx-1].endTime),
+                   endTime: ts.endTime !== undefined ? ts.endTime : ts.timestamp,
+                   actionIndex: ts.actionIndex
+                 }));
+                 setTimestampBlocks(convertedBlocks);
                  setMessage("Loaded existing annotations. You can modify them and submit to overwrite.");
              }
-        } else if (timestampBlocks.length === 1 && timestampBlocks[0].timestamp === 0) {
-      // Initialize the first block with a reasonable timestamp
-      const initialTimestamp = Math.min(videoDuration / 2, videoDuration - 1);
-      setTimestampBlocks([{ timestamp: initialTimestamp, actionIndex: 0 }]);
+        } else if (timestampBlocks.length === 1 && timestampBlocks[0].endTime === 0) {
+          // Initialize the first block with a reasonable start/end time
+          const initialEnd = Math.min(videoDuration / 2, videoDuration - 1);
+          setTimestampBlocks([{ startTime: 0, endTime: initialEnd, actionIndex: 0 }]);
     }
     }
   }, [actions, videoDuration, initialTimestamps]);
 
-  // Initialize video element array when timestampBlocks change
+  // Initialize video element arrays when timestampBlocks change
   useEffect(() => {
     if (timestampBlocks.length > 0) {
-      // Create video element references for each timestamp block
-      const videoEls = timestampBlocks.map(() => React.createRef());
-      setVideoElements(videoEls);
+      // Create video element references for start and end previews
+      const startVideoEls = timestampBlocks.map(() => React.createRef());
+      const endVideoEls = timestampBlocks.map(() => React.createRef());
+      setStartVideoElements(startVideoEls);
+      setEndVideoElements(endVideoEls);
     }
   }, [timestampBlocks.length]);
 
@@ -237,31 +334,40 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
   // Add timestamp block at specific position
   const addTimestampBlock = (afterIndex = -1) => {
     let insertIndex;
-    let newTimestamp;
+    let newStartTime, newEndTime;
 
     if (afterIndex === -1) {
       // Add at the end (fallback for existing behavior)
       insertIndex = timestampBlocks.length;
-      const lastTimestamp = timestampBlocks.length > 0 ? timestampBlocks[timestampBlocks.length - 1].timestamp : 0;
-      newTimestamp = Math.min(lastTimestamp + (videoDuration / 10), videoDuration - 1);
+      const lastBlock = timestampBlocks.length > 0 ? timestampBlocks[timestampBlocks.length - 1] : null;
+      newStartTime = lastBlock ? lastBlock.endTime : 0;
+      newEndTime = Math.min(newStartTime + (videoDuration / 10), videoDuration - 0.1);
     } else {
       // Insert after the specified index
       insertIndex = afterIndex + 1;
-      const currentTimestamp = timestampBlocks[afterIndex].timestamp;
-      const nextTimestamp = insertIndex < timestampBlocks.length ? timestampBlocks[insertIndex].timestamp : videoDuration;
+      const currentBlock = timestampBlocks[afterIndex];
+      const nextBlock = insertIndex < timestampBlocks.length ? timestampBlocks[insertIndex] : null;
 
-      // Set new timestamp to just after the previous event's end time (+ a few frames worth)
-      // This allows user to drag forward naturally following the video timeline
-      const smallOffset = Math.min(0.5, (nextTimestamp - currentTimestamp) * 0.1); // 0.5 sec or 10% of gap, whichever is smaller
-      newTimestamp = Math.min(
-        currentTimestamp + smallOffset,
-        nextTimestamp - 0.1, // Ensure it's at least 0.1s before the next event
+      if (twoOperatorMode) {
+        // In two-operator mode, allow flexible positioning
+        newStartTime = currentBlock.endTime;
+        newEndTime = nextBlock 
+          ? Math.min(currentBlock.endTime + 2, nextBlock.startTime - 0.1) 
+          : Math.min(currentBlock.endTime + 2, videoDuration - 0.1);
+      } else {
+        // In single-operator mode, sequential positioning
+        newStartTime = currentBlock.endTime;
+        const nextEndTime = nextBlock ? nextBlock.endTime : videoDuration;
+        newEndTime = Math.min(
+          (currentBlock.endTime + nextEndTime) / 2,
         videoDuration - 0.1
       );
+      }
     }
 
     const newBlock = {
-      timestamp: newTimestamp,
+      startTime: newStartTime,
+      endTime: Math.max(newEndTime, newStartTime + 0.5), // Ensure minimum duration
       actionIndex: 0 // Default to first action
     };
 
@@ -286,12 +392,12 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
     // When user watches the main video, automatically track time updates for the nearest timestamp
     const mainTime = videoRef.current.currentTime;
 
-    // Find the timestamp closest to current time
+    // Find the timestamp block closest to current time (using endTime for comparison)
     let closestIndex = 0;
-    let minDiff = Math.abs(mainTime - timestampBlocks[0].timestamp);
+    let minDiff = Math.abs(mainTime - timestampBlocks[0].endTime);
 
     for (let i = 1; i < timestampBlocks.length; i++) {
-      const diff = Math.abs(mainTime - timestampBlocks[i].timestamp);
+      const diff = Math.abs(mainTime - timestampBlocks[i].endTime);
       if (diff < minDiff) {
         minDiff = diff;
         closestIndex = i;
@@ -306,9 +412,10 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
   }, [currentTime, timestampBlocks, videoRef]);
 
   // Submit timestamps to the backend
-  const submitTimestamps = async (videoId, timestampData) => {
+  const submitTimestamps = async (videoId, timestampData, isTwoOperatorMode = false) => {
     setMessage('Submitting timestamp data...');
     console.log(`Submitting timestamp data to backend, video ID: ${videoId}`);
+    console.log(`Two-operator mode: ${isTwoOperatorMode}`);
     console.log('Detailed timestamp data being sent:', JSON.stringify(timestampData, null, 2));
 
     // Log each timestamp entry for debugging
@@ -322,7 +429,11 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
     });
 
     try {
-      const requestBody = { timestamps: timestampData };
+      // Include two-operator mode flag in request body
+      const requestBody = { 
+        timestamps: timestampData,
+        twoOperatorMode: isTwoOperatorMode
+      };
       console.log('Request body:', JSON.stringify(requestBody, null, 2));
 
       const response = await fetch(`${API_BASE_URL}/api/v1/videos/${videoId}/split`, {
@@ -375,6 +486,7 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
     }
 
     console.log(`Using uploaded video ID: ${uploadedVideoId}`);
+    console.log(`Two-operator mode: ${twoOperatorMode}`);
 
     // Validate video and timestamps
     if (!videoRef || !videoRef.current) {
@@ -387,45 +499,32 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
       return;
     }
 
-    // Sort timestamp blocks by timestamp value
-    const sortedBlocks = [...timestampBlocks].sort((a, b) => a.timestamp - b.timestamp);
-
-    // Build timestamp data structure needed by the backend
-    // Only create segments for user-defined events, not gaps
+    // Build timestamp data - now using explicit start/end times
     const timestampData = [];
 
-    // For each timestamp block, create a segment that represents the action
-    // We'll create segments of reasonable duration around each timestamp
-    for (let i = 0; i < sortedBlocks.length; i++) {
-      const block = sortedBlocks[i];
-      const timestamp = parseFloat(block.timestamp);
+    for (let i = 0; i < timestampBlocks.length; i++) {
+      const block = timestampBlocks[i];
+      const start = parseFloat(block.startTime);
+      const end = parseFloat(block.endTime);
 
-      // Create a segment around the timestamp
-      // If it's the first timestamp, start from beginning
-      // If it's the last timestamp, end at video end
-      // Otherwise, create segments between consecutive timestamps
-
-      let start, end;
-
-      if (i === 0) {
-        // First event: from start to this timestamp
-        start = 0;
-        end = timestamp;
-      } else {
-        // Subsequent events: from previous timestamp to this timestamp
-        start = parseFloat(sortedBlocks[i - 1].timestamp);
-        end = timestamp;
+      // Validate duration
+      if (end - start < 0.1) {
+        setError(`Event ${i + 1} has invalid duration (less than 0.1 seconds). Start: ${start.toFixed(2)}s, End: ${end.toFixed(2)}s`);
+        return;
       }
 
-      // Only add segments that have meaningful duration (at least 0.1 seconds)
-      if (end - start >= 0.1) {
+      // Validate bounds
+      if (start < 0 || end > videoDuration) {
+        setError(`Event ${i + 1} has timestamps outside video bounds (0 - ${videoDuration.toFixed(2)}s)`);
+        return;
+      }
+
         timestampData.push({
           start: start,
           end: end,
-          actionIndex: block.actionIndex, // Include action index information
-          actionDescription: actions[block.actionIndex] // Include action description for reference
+        actionIndex: block.actionIndex,
+        actionDescription: actions[block.actionIndex]
         });
-      }
     }
 
     if (timestampData.length === 0) {
@@ -434,9 +533,10 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
     }
 
     console.log('Timestamp data to be sent:', timestampData);
+    console.log('Two-operator mode:', twoOperatorMode);
 
-    // Submit timestamps to backend
-    submitTimestamps(uploadedVideoId, timestampData);
+    // Submit timestamps to backend with two-operator mode flag
+    submitTimestamps(uploadedVideoId, timestampData, twoOperatorMode);
   };
 
   return (
@@ -456,6 +556,40 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
           Specify the video frame rate for precise timestamp control
         </Form.Text>
       </Form.Group>
+
+      {/* Two-Operator Mode Toggle */}
+      <Form.Group className="mb-3">
+        <Form.Check
+          type="switch"
+          id="two-operator-mode"
+          label="Two-Operator Mode (Allow Concurrent Actions)"
+          checked={twoOperatorMode}
+          onChange={(e) => setTwoOperatorMode(e.target.checked)}
+        />
+        <Form.Text className="text-muted">
+          {twoOperatorMode 
+            ? "Enabled: Timestamps can overlap for concurrent actions by multiple operators"
+            : "Disabled: Timestamps must be sequential (single operator)"}
+        </Form.Text>
+      </Form.Group>
+
+      {/* Continuous Coverage Toggle - only visible in two-operator mode */}
+      {twoOperatorMode && (
+        <Form.Group className="mb-3 ms-4" style={{ borderLeft: '3px solid #28a745', paddingLeft: '12px' }}>
+          <Form.Check
+            type="switch"
+            id="continuous-coverage"
+            label="Continuous Timeline Coverage (Auto-fix Gaps)"
+            checked={continuousCoverage}
+            onChange={(e) => setContinuousCoverage(e.target.checked)}
+          />
+          <Form.Text className="text-muted">
+            {continuousCoverage 
+              ? "Enabled: Gaps are automatically closed by snapping to previous action's end time. Overlapping (concurrent) actions are still allowed."
+              : "Disabled: Free positioning allowed - gaps may occur between non-overlapping actions."}
+          </Form.Text>
+        </Form.Group>
+      )}
 
       {/* Error notifications */}
       {error && (
@@ -525,11 +659,82 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
               <Card.Body>
                 <Row>
                   <Col lg={6}>
-                    {/* Smooth native video preview */}
+                    {/* Video preview section */}
+                    {twoOperatorMode ? (
+                      /* TWO-OPERATOR MODE: Dual video previews stacked vertically */
+                      <div className="mb-3">
+                        {/* START TIME Preview */}
+                        <div className="action-video-preview mb-3" style={{ borderLeft: '4px solid #28a745', paddingLeft: '12px', background: 'linear-gradient(135deg, rgba(40,167,69,0.05) 0%, rgba(40,167,69,0.02) 100%)', borderRadius: '8px', padding: '12px' }}>
+                          <div className="d-flex align-items-center mb-2">
+                            <span className="badge bg-success me-2">START</span>
+                            <small className="text-success"><strong>{(block.startTime || 0).toFixed(2)}s</strong></small>
+                          </div>
+                          <div className="preview-container">
+                            <video
+                              ref={startVideoElements[index]}
+                              className="preview-video"
+                              width="280"
+                              height="158"
+                              src={videoUrl}
+                              preload="metadata"
+                              muted
+                              playsInline
+                              style={{
+                                maxWidth: '100%',
+                                height: 'auto',
+                                borderRadius: '8px',
+                                boxShadow: '0 3px 10px rgba(40,167,69,0.25)',
+                                border: '2px solid #28a745'
+                              }}
+                              onLoadedMetadata={() => {
+                                metadataReadyRef.current[`start_${index}`] = true;
+                                if (timestampBlocks[index]) {
+                                  updateStartPreview(index, timestampBlocks[index].startTime);
+                                }
+                              }}
+                            />
+                          </div>
+                        </div>
+                        
+                        {/* END TIME Preview */}
+                        <div className="action-video-preview" style={{ borderLeft: '4px solid #dc3545', paddingLeft: '12px', background: 'linear-gradient(135deg, rgba(220,53,69,0.05) 0%, rgba(220,53,69,0.02) 100%)', borderRadius: '8px', padding: '12px' }}>
+                          <div className="d-flex align-items-center mb-2">
+                            <span className="badge bg-danger me-2">END</span>
+                            <small className="text-danger"><strong>{(block.endTime || 0).toFixed(2)}s</strong></small>
+                          </div>
+                          <div className="preview-container">
+                            <video
+                              ref={endVideoElements[index]}
+                              className="preview-video"
+                              width="280"
+                              height="158"
+                              src={videoUrl}
+                              preload="metadata"
+                              muted
+                              playsInline
+                              style={{
+                                maxWidth: '100%',
+                                height: 'auto',
+                                borderRadius: '8px',
+                                boxShadow: '0 3px 10px rgba(220,53,69,0.25)',
+                                border: '2px solid #dc3545'
+                              }}
+                              onLoadedMetadata={() => {
+                                metadataReadyRef.current[`end_${index}`] = true;
+                                if (timestampBlocks[index]) {
+                                  updateEndPreview(index, timestampBlocks[index].endTime);
+                                }
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      /* SINGLE-OPERATOR MODE: Single video preview (end time only) */
                     <div className="action-video-preview mb-3">
                       <div className="preview-container">
                         <video
-                          ref={videoElements[index]}
+                            ref={endVideoElements[index]}
                           className="preview-video"
                           width="320"
                           height="180"
@@ -544,19 +749,18 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
                             boxShadow: '0 4px 12px rgba(0,0,0,0.15)'
                           }}
                           onLoadedMetadata={() => {
-                            metadataReadyRef.current[index] = true;
+                              metadataReadyRef.current[`end_${index}`] = true;
                             if (timestampBlocks[index]) {
-                              updatePreview(index, timestampBlocks[index].timestamp);
+                                updateEndPreview(index, timestampBlocks[index].endTime);
                             }
                           }}
                         />
-
-                        {/* Time indicator overlay */}
                         <div className="preview-time-indicator">
-                          {block.timestamp.toFixed(2)}s
+                            {(block.endTime || 0).toFixed(2)}s
                         </div>
                       </div>
                     </div>
+                    )}
                   </Col>
                   <Col lg={6}>
                     <h5 className="mb-3">Action Selection</h5>
@@ -577,38 +781,116 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
                     <h5 className="mb-3">Description</h5>
                     <p className="action-description">{actions[block.actionIndex]}</p>
 
-                    <h5 className="mt-4 mb-3">Set Timestamp</h5>
+                    <h5 className="mt-4 mb-3">Set Time Range</h5>
+
+                    {twoOperatorMode ? (
+                      /* TWO-OPERATOR MODE: Range Slider with two handles */
                     <Form.Group>
-                      <Form.Label>{`Completion Time (seconds)`}</Form.Label>
+                        <Form.Label>Start & End Time (drag both handles)</Form.Label>
+                        <div style={{ padding: '10px 20px', marginTop: '15px' }}>
+                          <Slider
+                            range
+                            min={0}
+                            max={videoDuration || 100}
+                            step={frameTimeStep}
+                            value={[block.startTime || 0, block.endTime || 0]}
+                            onChange={(values) => handleRangeChange(index, values)}
+                            onChangeComplete={(values) => updatePreview(index, values[1])}
+                            styles={{
+                              track: { backgroundColor: '#007bff', height: 8 },
+                              rail: { backgroundColor: '#e9ecef', height: 8 },
+                              handle: { 
+                                borderColor: '#007bff',
+                                height: 20, 
+                                width: 20, 
+                                marginTop: -6,
+                                boxShadow: '0 2px 6px rgba(0,0,0,0.3)'
+                              }
+                            }}
+                          />
+                        </div>
+                        <div className="d-flex justify-content-between mt-2">
+                          <small className="text-success">
+                            <strong>Start:</strong> {(block.startTime || 0).toFixed(2)}s
+                          </small>
+                          <small className="text-danger">
+                            <strong>End:</strong> {(block.endTime || 0).toFixed(2)}s
+                          </small>
+                        </div>
+                        <div className="d-flex justify-content-between mt-1">
+                          <small className="text-muted">0s</small>
+                          <small className="text-muted">Duration: {((block.endTime || 0) - (block.startTime || 0)).toFixed(2)}s</small>
+                          <small className="text-muted">{videoDuration ? `${videoDuration.toFixed(1)}s` : '100s'}</small>
+                        </div>
+                        
+                        {/* Manual input fields for precise control */}
+                        <Row className="mt-3">
+                          <Col xs={6}>
+                            <Form.Group>
+                              <Form.Label className="small text-success">Start Time (s)</Form.Label>
+                              <Form.Control
+                                type="number"
+                                min="0"
+                                max={(block.endTime || 0) - 0.1}
+                                step={frameTimeStep}
+                                value={block.startTime || 0}
+                                onChange={(e) => handleRangeChange(index, [parseFloat(e.target.value), block.endTime])}
+                                size="sm"
+                              />
+                            </Form.Group>
+                          </Col>
+                          <Col xs={6}>
+                            <Form.Group>
+                              <Form.Label className="small text-danger">End Time (s)</Form.Label>
+                              <Form.Control
+                                type="number"
+                                min={(block.startTime || 0) + 0.1}
+                                max={videoDuration || 100}
+                                step={frameTimeStep}
+                                value={block.endTime || 0}
+                                onChange={(e) => handleRangeChange(index, [block.startTime, parseFloat(e.target.value)])}
+                                size="sm"
+                              />
+                            </Form.Group>
+                          </Col>
+                        </Row>
+                      </Form.Group>
+                    ) : (
+                      /* SINGLE-OPERATOR MODE: Original single slider (end time only) */
+                      <Form.Group>
+                        <Form.Label>Completion Time (seconds)</Form.Label>
                       <Form.Control
                         type="range"
                         min="0"
                         max={videoDuration || 100}
-                        step={frameTimeStep} // Use frame-rate based step
-                        value={block.timestamp || 0}
+                          step={frameTimeStep}
+                          value={block.endTime || 0}
                         onChange={(e) => handleTimestampChange(index, e.target.value)}
-                        onMouseUp={() => updatePreview(index, timestampBlocks[index]?.timestamp || 0)}
-                        onTouchEnd={() => updatePreview(index, timestampBlocks[index]?.timestamp || 0)}
+                          onMouseUp={() => updatePreview(index, block.endTime || 0)}
+                          onTouchEnd={() => updatePreview(index, block.endTime || 0)}
                         className="timestamp-slider"
                       />
                       <div className="d-flex justify-content-between">
                         <small>0s</small>
                         <small>{videoDuration ? `${videoDuration.toFixed(1)}s` : '100s'}</small>
                       </div>
-                    </Form.Group>
-
                     <Form.Group className="mt-3">
                       <Form.Control
                         type="number"
                         min="0"
                         max={videoDuration || 100}
                         step={frameTimeStep}
-                        value={block.timestamp || 0}
+                            value={block.endTime || 0}
                         onChange={(e) => handleTimestampChange(index, e.target.value)}
                         className="timestamp-input"
                       />
                       <Form.Text className="text-muted">seconds</Form.Text>
                     </Form.Group>
+                        <Form.Text className="text-muted d-block mt-2">
+                          Start: {index === 0 ? '0.00' : (timestampBlocks[index-1]?.endTime || 0).toFixed(2)}s → End: {(block.endTime || 0).toFixed(2)}s
+                        </Form.Text>
+                      </Form.Group>
+                    )}
                   </Col>
                 </Row>
 
@@ -806,6 +1088,48 @@ const ActionTimestampEditor = ({ actions = [], uploadedVideoId, videoUrl, initia
 
         .alert-success {
           border-left: 4px solid #28a745;
+        }
+
+        /* Range slider styles for two-operator mode */
+        .rc-slider {
+          margin: 10px 0;
+        }
+
+        .rc-slider-track {
+          background-color: #007bff !important;
+          height: 8px !important;
+        }
+
+        .rc-slider-rail {
+          background-color: #e9ecef !important;
+          height: 8px !important;
+        }
+
+        .rc-slider-handle {
+          border: 2px solid #007bff !important;
+          height: 20px !important;
+          width: 20px !important;
+          margin-top: -6px !important;
+          box-shadow: 0 2px 6px rgba(0,0,0,0.2);
+          opacity: 1 !important;
+        }
+
+        .rc-slider-handle:nth-child(3) {
+          border-color: #28a745 !important;
+          background-color: #28a745 !important;
+        }
+
+        .rc-slider-handle:nth-child(4) {
+          border-color: #dc3545 !important;
+          background-color: #dc3545 !important;
+        }
+
+        .rc-slider-handle:hover {
+          border-color: #0056b3 !important;
+        }
+
+        .rc-slider-handle-dragging {
+          box-shadow: 0 0 0 5px rgba(0, 123, 255, 0.25) !important;
         }
       `}</style>
     </div>

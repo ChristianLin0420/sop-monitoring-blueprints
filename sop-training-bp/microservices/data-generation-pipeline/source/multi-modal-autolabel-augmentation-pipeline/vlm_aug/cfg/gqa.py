@@ -11,5 +11,10 @@
 ######################################################################################################
 
 
+# Single-operator templates (original)
 QUESTION_TEMPLATE = "Question: What step is the [SUBJECT] doing in the video?"
 ANSWERS_TEMPLATE = "Answer: The [SUBJECT] is [STEP]."
+
+# Two-operator / Concurrent action templates (only used when two-operator mode is ON)
+QUESTION_TEMPLATE_CONCURRENT = "Question: What steps are being performed in the video?"
+ANSWERS_TEMPLATE_CONCURRENT = "Answer: The workers are [STEPS]."
